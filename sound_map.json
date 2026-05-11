@@ -1,0 +1,15 @@
+{
+  "S1:+X": "sensor-1 drums/Closed Hi-Hat.wav",
+  "S1:-X": "sensor-1 drums/Open Hi-Hat.wav",
+  "S1:+Y": "sensor-1 drums/Splash Cymbal.wav",
+  "S1:-Y": "sensor-1 drums/China Cymbal.wav",
+  "S1:+Z": "sensor-1 drums/Cowbell.wav",
+  "S1:-Z": "sensor-1 drums/Clap.wav",
+
+  "S2:+X": "sensor-2 drums/Snare Drum.wav",
+  "S2:-X": "sensor-2 drums/KIck Drum.wav",
+  "S2:+Y": "sensor-2 drums/High Tom.wav",
+  "S2:-Y": "sensor-2 drums/Floor Tom.wav",
+  "S2:+Z": "sensor-2 drums/Crash Cymbal.wav",
+  "S2:-Z": "sensor-2 drums/Ride Cymbal.wav"
+}
