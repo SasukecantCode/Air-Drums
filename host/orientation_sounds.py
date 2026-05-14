@@ -13,7 +13,7 @@ from typing import Dict, Optional, Tuple
 
 
 SENSOR_RE = re.compile(
-    r"S(?P<sid>[12])\s*->\s*X:\s*(?P<x>-?\d+)\s*Y:\s*(?P<y>-?\d+)\s*Z:\s*(?P<z>-?\d+)",
+    r"S(?P<sid>[12])(?P<cal>C)?\s*->\s*X:\s*(?P<x>-?\d+)\s*Y:\s*(?P<y>-?\d+)\s*Z:\s*(?P<z>-?\d+)",
     re.IGNORECASE,
 )
 
@@ -43,6 +43,56 @@ def play_wav(player: str, wav_path: str) -> None:
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _is_center(label: Optional[str]) -> bool:
+    return label is None or label == "CENTER"
+
+
+def _mag3(x: int, y: int, z: int) -> int:
+    return max(abs(x), abs(y), abs(z))
+
+
+def _select_mapped_wav(
+    mapping: Dict[str, str],
+    *,
+    sensor_id: str,
+    zone: str,
+    strike_number: int,
+) -> Optional[str]:
+    """Pick a WAV reference from mapping.
+
+    New sequential keys:
+    - S1:any (or S1:*) => always
+    - S2:1 / S2:2 / S2:3 => strike sequence
+
+    Back-compat (older orientation keys):
+    - S<id>:<zone> (e.g. S1:+Z)
+    """
+    # Sensor-agnostic fallback
+    any_key = f"S{sensor_id}:any"
+    star_key = f"S{sensor_id}:*"
+
+    if sensor_id == "2":
+        seq_key = f"S2:{strike_number}"
+        if seq_key in mapping:
+            return mapping[seq_key]
+
+    if any_key in mapping:
+        return mapping[any_key]
+    if star_key in mapping:
+        return mapping[star_key]
+
+    zone_key = f"S{sensor_id}:{zone}"
+    if zone_key in mapping:
+        return mapping[zone_key]
+
+    # Last resort: any key for this sensor (stable deterministic order)
+    prefix = f"S{sensor_id}:"
+    for k in sorted(mapping.keys()):
+        if k.startswith(prefix):
+            return mapping[k]
+    return None
 
 
 def zone_label_plane(cx: int, cy: int, cz: int, axis_thresh: int, z_plane: int, z_vert: int) -> str:
@@ -84,12 +134,37 @@ def zone_label_drift(cx: int, cy: int, cz: int, axis_thresh: int) -> str:
     return "+Z" if cz >= 0 else "-Z"
 
 
+def zone_label_z_only(cx: int, cy: int, cz: int, axis_thresh: int) -> str:
+    """Trigger using only Z axis (best when playing upright)."""
+    if abs(cz) < axis_thresh:
+        return "CENTER"
+    return "+Z" if cz >= 0 else "-Z"
+
+
 def load_map(map_path: str) -> Dict[str, str]:
     with open(map_path, "r", encoding="utf-8") as f:
         mapping = json.load(f)
     if not isinstance(mapping, dict):
         raise ValueError("sound map must be a JSON object")
     return {str(k): str(v) for k, v in mapping.items()}
+
+
+def load_profile(profile_path: str) -> Optional[dict]:
+    if not os.path.exists(profile_path):
+        return None
+    try:
+        with open(profile_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_profile(profile_path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(profile_path) or ".", exist_ok=True)
+    with open(profile_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
 
 
 def load_calibration(
@@ -198,9 +273,17 @@ class DebouncedOrientation:
     def mark_played(self) -> None:
         self._last_play_ts = time.time()
 
+    def stable_label(self) -> Optional[str]:
+        return self._stable
+
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Play WAVs on ADXL345 orientation changes (reads Arduino serial output).")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Play WAVs on ADXL345 strike events (reads Arduino serial output). "
+            "A strike is detected when a sensor transitions from CENTER to any non-CENTER zone."
+        )
+    )
     parser.add_argument("--port", default="/dev/ttyUSB0", help="Serial port, e.g. /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=115200, help="Baud rate (must match Arduino Serial.begin)")
     parser.add_argument("--map", dest="map_path", default="sound_map.json", help="JSON mapping file")
@@ -211,8 +294,70 @@ def main() -> int:
         help="Fail if --calibration-file is missing instead of auto-calibrating",
     )
     parser.add_argument("--player", default=None, help="Audio player: paplay, aplay, or custom command")
+    parser.add_argument(
+        "--no-play",
+        action="store_true",
+        help="Do not play audio (useful as a calibrated serial monitor).",
+    )
     parser.add_argument("--stable-count", type=int, default=1, help="Samples needed to accept an orientation")
     parser.add_argument("--cooldown-ms", type=int, default=250, help="Minimum time between plays per sensor")
+    parser.add_argument(
+        "--hit-threshold",
+        type=int,
+        default=0,
+        help=(
+            "Minimum max(|x|,|y|,|z|) (after calibration) required to trigger a sound on an orientation change; "
+            "0 = use --threshold"
+        ),
+    )
+    parser.add_argument(
+        "--rearm-threshold",
+        type=int,
+        default=0,
+        help=(
+            "Max max(|x|,|y|,|z|) (after calibration) needed to re-arm after a trigger; "
+            "0 = half of hit threshold"
+        ),
+    )
+    parser.add_argument(
+        "--guide",
+        action="store_true",
+        help=(
+            "Interactive mode: prompts you to hold/swing the sticks and prints which orientation labels are observed. "
+            "No audio is played."
+        ),
+    )
+    parser.add_argument(
+        "--swing-calibrate",
+        action="store_true",
+        help=(
+            "Run the same swing orientation calibration (neutral/up/down) at startup, then continue into sound mode. "
+            "This is meant to be used with down-swing-only triggering."
+        ),
+    )
+    parser.add_argument(
+        "--profile-file",
+        default="orientation_profile.json",
+        help=(
+            "Path to orientation profile JSON (repo-relative by default). Used to trigger sounds only on learned down-swing."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-profile",
+        action="store_true",
+        help="Ignore any existing orientation profile and trigger on any non-CENTER orientation change.",
+    )
+    parser.add_argument(
+        "--no-write-profile",
+        action="store_true",
+        help="In --guide mode, do not write the learned profile file.",
+    )
+    parser.add_argument(
+        "--guide-step-seconds",
+        type=float,
+        default=3.0,
+        help="Seconds to sample each guided movement step (only with --guide)",
+    )
     parser.add_argument(
         "--threshold",
         type=int,
@@ -221,9 +366,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["drift", "plane"],
+        choices=["drift", "plane", "z"],
         default="drift",
-        help="Classification mode: drift=dominant-axis deviation from origin, plane=XY-plane vs ±Z",
+        help="Classification mode: drift=dominant-axis deviation from origin, plane=XY-plane vs ±Z, z=Z-only",
     )
     parser.add_argument(
         "--z-plane",
@@ -252,10 +397,32 @@ def main() -> int:
         map_path = os.path.join(repo_root, map_path)
 
     mapping = load_map(map_path)
-    player = pick_player(args.player)
+    player = None if args.no_play else pick_player(args.player)
+
+    profile_path = args.profile_file
+    if not os.path.isabs(profile_path):
+        profile_path = os.path.join(repo_root, profile_path)
+    # If we're doing a swing calibration now, ignore any previous profile and overwrite.
+    profile = None if (args.ignore_profile or args.swing_calibrate or args.guide) else load_profile(profile_path)
+    down_s1 = None
+    down_s2 = None
+    if profile:
+        down_s1 = (profile.get("S1", {}) or {}).get("down")
+        down_s2 = (profile.get("S2", {}) or {}).get("down")
+        if down_s1 or down_s2:
+            log(f"Loaded orientation profile: {os.path.relpath(profile_path, repo_root)}")
+            if down_s1:
+                log(f"  S1 down={down_s1}")
+            if down_s2:
+                log(f"  S2 down={down_s2}")
+        else:
+            profile = None
 
     s1 = DebouncedOrientation(stable_count=args.stable_count, cooldown_ms=args.cooldown_ms)
     s2 = DebouncedOrientation(stable_count=args.stable_count, cooldown_ms=args.cooldown_ms)
+
+    s1_strikes = 0
+    s2_strikes = 0
 
     # Load saved calibration (if provided)
     recommended_threshold: Optional[int] = None
@@ -287,6 +454,14 @@ def main() -> int:
     if axis_thresh <= 0:
         axis_thresh = recommended_threshold if recommended_threshold is not None else 80
 
+    hit_thresh = args.hit_threshold
+    if hit_thresh <= 0:
+        hit_thresh = axis_thresh
+
+    rearm_thresh = args.rearm_threshold
+    if rearm_thresh <= 0:
+        rearm_thresh = max(1, hit_thresh // 2)
+
     z_plane = args.z_plane
     if z_plane <= 0:
         z_plane = recommended_z_plane if recommended_z_plane is not None else axis_thresh
@@ -295,7 +470,10 @@ def main() -> int:
     if z_vert <= 0:
         z_vert = recommended_z_vert if recommended_z_vert is not None else max(axis_thresh * 2, axis_thresh + 80)
 
-    log(f"Using mode={args.mode} axis_thresh={axis_thresh} z_plane={z_plane} z_vert={z_vert}")
+    log(
+        f"Using mode={args.mode} axis_thresh={axis_thresh} hit_thresh={hit_thresh} rearm_thresh={rearm_thresh} "
+        f"z_plane={z_plane} z_vert={z_vert}"
+    )
 
     # Calibration accumulators (simple mean offset)
     cal_end = time.time() + max(0.0, args.calibrate_seconds)
@@ -318,7 +496,61 @@ def main() -> int:
         buf = b""
         last_s1: Optional[Tuple[int, int, int]] = None
         last_s2: Optional[Tuple[int, int, int]] = None
+        last_s1_cal: bool = False
+        last_s2_cal: bool = False
         try:
+            # Trigger gating to improve playability (reduces jitter-trigger spam)
+            s1_armed = True
+            s2_armed = True
+
+            # Guided orientation learning (optional)
+            guide_steps = [
+                "Hold sticks straight/neutral (still)",
+                "Swing UP and hold briefly",
+                "Swing DOWN and hold briefly",
+            ]
+            guide_active = bool(args.guide or args.swing_calibrate)
+            guide_only = bool(args.guide) and not bool(args.swing_calibrate)
+            guide_idx = 0
+            guide_end_ts = 0.0
+            guide_counts_1: Dict[str, int] = {}
+            guide_counts_2: Dict[str, int] = {}
+
+            def guide_reset_window() -> None:
+                nonlocal guide_counts_1, guide_counts_2
+                guide_counts_1 = {}
+                guide_counts_2 = {}
+
+            def guide_add(counts: Dict[str, int], label: str) -> None:
+                counts[label] = counts.get(label, 0) + 1
+
+            def guide_summarize(name: str, counts: Dict[str, int]) -> str:
+                if not counts:
+                    return f"{name}: (no samples)"
+                best_label = max(counts.items(), key=lambda kv: kv[1])[0]
+                total = sum(counts.values())
+                top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:4]
+                top_s = ", ".join([f"{k}:{v}" for k, v in top])
+                return f"{name}: dominant={best_label} ({counts[best_label]}/{total}) [{top_s}]"
+
+            def guide_best_non_center(counts: Dict[str, int]) -> Optional[str]:
+                # Return the most frequent non-CENTER label, or None.
+                for label, _n in sorted(counts.items(), key=lambda kv: kv[1], reverse=True):
+                    if label != "CENTER":
+                        return label
+                return None
+
+            guide_results: Dict[str, Dict[str, Optional[str]]] = {"S1": {}, "S2": {}}
+
+            if guide_active:
+                if guide_only:
+                    log("GUIDE MODE: follow prompts; sampling orientations (no audio). Press Ctrl+C to exit.")
+                else:
+                    log("SWING CALIBRATION: follow prompts; then sound mode starts (down-swing only). Press Ctrl+C to exit.")
+                log(f"Step 1/{len(guide_steps)}: {guide_steps[0]} ({args.guide_step_seconds:.1f}s)")
+                guide_reset_window()
+                guide_end_ts = time.time() + max(0.5, args.guide_step_seconds)
+
             while True:
                 chunk = os.read(fd, 256)
                 if not chunk:
@@ -337,11 +569,13 @@ def main() -> int:
                     for m in SENSOR_RE.finditer(text):
                         saw_any = True
                         sid = m.group("sid")
+                        is_cal = m.group("cal") is not None
                         x = int(m.group("x"))
                         y = int(m.group("y"))
                         z = int(m.group("z"))
                         if sid == "1":
                             last_s1 = (x, y, z)
+                            last_s1_cal = is_cal
                             if not calibrated and time.time() <= cal_end:
                                 cal_count_1 += 1
                                 cal_sum_1[0] += x
@@ -349,6 +583,7 @@ def main() -> int:
                                 cal_sum_1[2] += z
                         else:
                             last_s2 = (x, y, z)
+                            last_s2_cal = is_cal
                             if not calibrated and time.time() <= cal_end:
                                 cal_count_2 += 1
                                 cal_sum_2[0] += x
@@ -382,45 +617,157 @@ def main() -> int:
                     x1, y1, z1 = last_s1
                     x2, y2, z2 = last_s2
 
-                    cx1 = int(round(x1 - off1[0]))
-                    cy1 = int(round(y1 - off1[1]))
-                    cz1 = int(round(z1 - off1[2]))
-                    cx2 = int(round(x2 - off2[0]))
-                    cy2 = int(round(y2 - off2[1]))
-                    cz2 = int(round(z2 - off2[2]))
+                    # If Arduino is already printing calibrated values (S1C/S2C),
+                    # do NOT subtract host-side offsets again.
+                    if last_s1_cal:
+                        cx1, cy1, cz1 = x1, y1, z1
+                    else:
+                        cx1 = int(round(x1 - off1[0]))
+                        cy1 = int(round(y1 - off1[1]))
+                        cz1 = int(round(z1 - off1[2]))
+
+                    if last_s2_cal:
+                        cx2, cy2, cz2 = x2, y2, z2
+                    else:
+                        cx2 = int(round(x2 - off2[0]))
+                        cy2 = int(round(y2 - off2[1]))
+                        cz2 = int(round(z2 - off2[2]))
 
                     if args.mode == "plane":
                         o1 = zone_label_plane(cx1, cy1, cz1, axis_thresh=axis_thresh, z_plane=z_plane, z_vert=z_vert)
                         o2 = zone_label_plane(cx2, cy2, cz2, axis_thresh=axis_thresh, z_plane=z_plane, z_vert=z_vert)
+                    elif args.mode == "z":
+                        o1 = zone_label_z_only(cx1, cy1, cz1, axis_thresh=axis_thresh)
+                        o2 = zone_label_z_only(cx2, cy2, cz2, axis_thresh=axis_thresh)
                     else:
                         o1 = zone_label_drift(cx1, cy1, cz1, axis_thresh=axis_thresh)
                         o2 = zone_label_drift(cx2, cy2, cz2, axis_thresh=axis_thresh)
 
+                    m1 = _mag3(cx1, cy1, cz1)
+                    m2 = _mag3(cx2, cy2, cz2)
+
+                    # Rearm once movement settles back down.
+                    if (not s1_armed) and (m1 <= rearm_thresh or _is_center(o1)):
+                        s1_armed = True
+                    if (not s2_armed) and (m2 <= rearm_thresh or _is_center(o2)):
+                        s2_armed = True
+
                     if args.do_print:
                         log(
-                            f"S1 raw({x1:>6},{y1:>6},{z1:>6}) cal({cx1:>6},{cy1:>6},{cz1:>6}) -> {o1} | "
-                            f"S2 raw({x2:>6},{y2:>6},{z2:>6}) cal({cx2:>6},{cy2:>6},{cz2:>6}) -> {o2}"
+                            f"S1{'C' if last_s1_cal else ''} raw({x1:>6},{y1:>6},{z1:>6}) cal({cx1:>6},{cy1:>6},{cz1:>6}) -> {o1} | "
+                            f"S2{'C' if last_s2_cal else ''} raw({x2:>6},{y2:>6},{z2:>6}) cal({cx2:>6},{cy2:>6},{cz2:>6}) -> {o2}"
                         )
 
-                    new1, changed1 = s1.update(o1)
-                    if changed1 and new1 and s1.can_play():
-                        key = f"S1:{new1}"
-                        if key in mapping:
-                            wav = resolve_wav(repo_root, mapping[key])
-                            if os.path.exists(wav):
-                                log(f"PLAY {key} -> {os.path.basename(wav)}")
-                                play_wav(player, wav)
-                                s1.mark_played()
+                    if guide_active:
+                        # Sample current labels during this guide window.
+                        guide_add(guide_counts_1, o1)
+                        guide_add(guide_counts_2, o2)
+                        if time.time() >= guide_end_ts:
+                            log(f"Guide result for: {guide_steps[guide_idx]}")
+                            log("  " + guide_summarize("S1", guide_counts_1))
+                            log("  " + guide_summarize("S2", guide_counts_2))
 
+                            # Store dominant label per step.
+                            step_key = "neutral" if guide_idx == 0 else ("up" if guide_idx == 1 else "down")
+                            guide_results["S1"][step_key] = guide_best_non_center(guide_counts_1)
+                            guide_results["S2"][step_key] = guide_best_non_center(guide_counts_2)
+
+                            guide_idx += 1
+                            if guide_idx >= len(guide_steps):
+                                if not args.no_write_profile:
+                                    save_profile(
+                                        profile_path,
+                                        {
+                                            "S1": guide_results.get("S1", {}),
+                                            "S2": guide_results.get("S2", {}),
+                                            "meta": {
+                                                "mode": args.mode,
+                                                "axis_thresh": axis_thresh,
+                                                "hit_thresh": hit_thresh,
+                                                "rearm_thresh": rearm_thresh,
+                                                "timestamp": int(time.time()),
+                                            },
+                                        },
+                                    )
+                                    log(f"Wrote profile: {os.path.relpath(profile_path, repo_root)}")
+                                    if guide_only:
+                                        log("Now run sound mode; it will only trigger on the learned DOWN label.")
+
+                                # Apply learned down labels immediately.
+                                down_s1 = (guide_results.get("S1", {}) or {}).get("down")
+                                down_s2 = (guide_results.get("S2", {}) or {}).get("down")
+                                if down_s1 or down_s2:
+                                    log("Learned DOWN labels:")
+                                    if down_s1:
+                                        log(f"  S1 down={down_s1}")
+                                    if down_s2:
+                                        log(f"  S2 down={down_s2}")
+
+                                if guide_only:
+                                    log("GUIDE DONE. Re-run with --print for live values if needed.")
+                                    return 0
+
+                                log("Swing calibration done. Starting sound mode now...")
+                                guide_active = False
+                                # Rearm both sensors after calibration.
+                                s1_armed = True
+                                s2_armed = True
+                                continue
+                            log(f"Step {guide_idx + 1}/{len(guide_steps)}: {guide_steps[guide_idx]} ({args.guide_step_seconds:.1f}s)")
+                            guide_reset_window()
+                            guide_end_ts = time.time() + max(0.5, args.guide_step_seconds)
+                        continue
+
+                    prev1 = s1.stable_label()
+                    new1, changed1 = s1.update(o1)
+                    # Play on any stable orientation change (ignore CENTER)
+                    if (
+                        changed1
+                        and new1 is not None
+                        and not _is_center(new1)
+                        and prev1 != new1
+                        and m1 >= hit_thresh
+                        and s1_armed
+                    ):
+                        if down_s1 and new1 != down_s1:
+                            continue
+                        s1_strikes += 1
+                        if (not args.no_play) and s1.can_play():
+                            wav_ref = _select_mapped_wav(mapping, sensor_id="1", zone=new1, strike_number=1)
+                            if wav_ref is not None:
+                                wav = resolve_wav(repo_root, wav_ref)
+                                if os.path.exists(wav):
+                                    log(f"TRIGGER S1 #{s1_strikes} ({new1}, mag={m1}) -> {os.path.basename(wav)}")
+                                    play_wav(player, wav)
+                                    s1.mark_played()
+                                    s1_armed = False
+
+                    prev2 = s2.stable_label()
                     new2, changed2 = s2.update(o2)
-                    if changed2 and new2 and s2.can_play():
-                        key = f"S2:{new2}"
-                        if key in mapping:
-                            wav = resolve_wav(repo_root, mapping[key])
-                            if os.path.exists(wav):
-                                log(f"PLAY {key} -> {os.path.basename(wav)}")
-                                play_wav(player, wav)
-                                s2.mark_played()
+                    # Play on any stable orientation change (ignore CENTER) and advance sequence.
+                    if (
+                        changed2
+                        and new2 is not None
+                        and not _is_center(new2)
+                        and prev2 != new2
+                        and m2 >= hit_thresh
+                        and s2_armed
+                    ):
+                        if down_s2 and new2 != down_s2:
+                            continue
+                        s2_strikes += 1
+                        seq = ((s2_strikes - 1) % 3) + 1
+                        if (not args.no_play) and s2.can_play():
+                            wav_ref = _select_mapped_wav(mapping, sensor_id="2", zone=new2, strike_number=seq)
+                            if wav_ref is not None:
+                                wav = resolve_wav(repo_root, wav_ref)
+                                if os.path.exists(wav):
+                                    log(
+                                        f"TRIGGER S2 #{s2_strikes} ({new2}, mag={m2}) (seq {seq}/3) -> {os.path.basename(wav)}"
+                                    )
+                                    play_wav(player, wav)
+                                    s2.mark_played()
+                                    s2_armed = False
 
         except KeyboardInterrupt:
             log("Stopping (Ctrl+C)")

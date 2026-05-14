@@ -1,0 +1,19 @@
+{
+  "S1": {
+    "down": "+Z",
+    "neutral": null,
+    "up": "-Z"
+  },
+  "S2": {
+    "down": "-Z",
+    "neutral": null,
+    "up": "+Z"
+  },
+  "meta": {
+    "axis_thresh": 60,
+    "hit_thresh": 60,
+    "mode": "z",
+    "rearm_thresh": 30,
+    "timestamp": 1778751572
+  }
+}

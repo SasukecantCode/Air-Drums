@@ -42,7 +42,7 @@ CAL_SECS ?= 3
 THRESH ?= 0
 ZPLANE ?= 0
 ZVERT ?= 0
-MODE ?= drift
+MODE ?= z
 STABLE ?= 1
 COOLDOWN ?= 200
 CAL_FILE ?= calibration.json
@@ -61,7 +61,7 @@ ARDUINO_CLI ?= arduino-cli
 
 PYTHON ?= python3
 
-.PHONY: help port ports cores prep compile upload monitor upload-monitor reset sound sound-debug sound-with-logs clean check-perms
+.PHONY: help port ports cores prep compile upload upload-clean monitor upload-monitor reset sound sound-debug sound-with-logs cal-monitor clean check-perms
 .PHONY: calibrate
 
 ifeq ($(strip $(INO)),)
@@ -78,6 +78,7 @@ help:
 	@echo "  cores          - List installed Arduino cores"
 	@echo "  compile        - Compile current sketch for $(FQBN)"
 	@echo "  upload         - Upload to $(PORT) (runs via 'sg $(SERIAL_GROUP)' for permissions)"
+	@echo "  upload-clean   - Clean rebuild + upload (bypasses cached builds)"
 	@echo "  monitor        - Serial monitor on $(PORT) @ $(BAUD) (via 'sg $(SERIAL_GROUP)')"
 	@echo "  upload-monitor - Upload then monitor"
 	@echo "  reset          - Pulse DTR on $(PORT) to reset the board (via 'sg $(SERIAL_GROUP)')"
@@ -85,6 +86,7 @@ help:
 	@echo "  sound          - Play WAVs on orientation changes (via 'sg $(SERIAL_GROUP)')"
 	@echo "  sound-debug    - Same as sound, but prints parsed/calibrated values"
 	@echo "  sound-with-logs - Live sound + logs (recommended)"
+	@echo "  cal-monitor     - Print calibrated XYZ (no audio)"
 	@echo "  clean          - Remove staged sketch folder ($(STAGE_DIR))"
 	@echo "  check-perms    - Show $(PORT) permissions and your groups"
 	@echo ""
@@ -114,6 +116,9 @@ compile: prep
 upload: prep
 	@sg $(SERIAL_GROUP) -c "$(ARDUINO_CLI) upload -p $(PORT) -b $(FQBN) $(SKETCH_DIR)"
 
+upload-clean: prep
+	@sg $(SERIAL_GROUP) -c "$(ARDUINO_CLI) compile -u --clean -p $(PORT) -b $(FQBN) $(SKETCH_DIR)"
+
 monitor:
 	@sg $(SERIAL_GROUP) -c "$(ARDUINO_CLI) monitor -p $(PORT) -c baudrate=$(BAUD)"
 
@@ -126,12 +131,18 @@ calibrate:
 	@sg $(SERIAL_GROUP) -c "$(PYTHON) host/calibrate_offsets.py --port $(PORT) --baud $(BAUD) --seconds $(CAL_SECS) --out $(CAL_FILE)"
 
 sound:
-	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --map sound_map.json --calibration-file $(CAL_FILE) --require-calibration --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN)"
+	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --map sound_map.json --calibration-file $(CAL_FILE) --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN) --swing-calibrate"
 
 sound-debug:
-	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --map sound_map.json --calibration-file $(CAL_FILE) --require-calibration --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN) --print"
+	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --map sound_map.json --calibration-file $(CAL_FILE) --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN) --swing-calibrate --print"
+
+guide:
+	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --calibration-file $(CAL_FILE) --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN) --guide"
 
 sound-with-logs: sound-debug
+
+cal-monitor:
+	@sg $(SERIAL_GROUP) -c "exec $(PYTHON) host/orientation_sounds.py --port $(PORT) --baud $(BAUD) --map sound_map.json --calibration-file $(CAL_FILE) --calibrate-seconds 0 --threshold $(THRESH) --mode $(MODE) --z-plane $(ZPLANE) --z-vert $(ZVERT) --stable-count $(STABLE) --cooldown-ms $(COOLDOWN) --print --no-play"
 
 clean:
 	@rm -rf $(STAGE_DIR)

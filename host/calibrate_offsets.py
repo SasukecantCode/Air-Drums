@@ -9,7 +9,7 @@ from typing import Optional, Tuple
 
 
 SENSOR_RE = re.compile(
-    r"S(?P<sid>[12])\s*->\s*X:\s*(?P<x>-?\d+)\s*Y:\s*(?P<y>-?\d+)\s*Z:\s*(?P<z>-?\d+)",
+    r"S(?P<sid>[12])(?P<cal>C)?\s*->\s*X:\s*(?P<x>-?\d+)\s*Y:\s*(?P<y>-?\d+)\s*Z:\s*(?P<z>-?\d+)",
     re.IGNORECASE,
 )
 
